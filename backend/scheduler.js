@@ -15,8 +15,8 @@ export function startScheduler(jobQueue, enqueueWorkflow, isBusy) {
       for (const workflow of workflows || []) {
         if (isBusy(workflow.id) || !shouldRunWorkflow(workflow, lastRunTimes.get(workflow.id))) continue;
         try {
-          await enqueueWorkflow(workflow);
-          lastRunTimes.set(workflow.id, Date.now());
+          const job = await enqueueWorkflow(workflow);
+          if (job) lastRunTimes.set(workflow.id, Date.now());
         } catch (error) {
           console.error('Could not schedule workflow:', workflow.id, error.message);
         }

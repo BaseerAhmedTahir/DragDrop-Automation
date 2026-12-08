@@ -1,4 +1,5 @@
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import { requireUser, ownsJob } from './access.js';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -197,6 +198,24 @@ async function executeErrorHandler(config) {
     throw new Error(`Error handler failed: ${error.message}`);
   }
 }
+// Shared queue construction for scheduled and manual executions.
+async function enqueueWorkflow(workflow, source = 'scheduler') {
+  const { data: run, error } = await supabase.from('workflow_runs')
+    .insert([{ workflow_id: workflow.id, user_id: workflow.user_id, status: 'running', logs: [] }])
+    .select().single();
+  if (error || !run) throw new Error('Failed to create workflow run');
+  const job = { id: randomUUID(), workflowId: workflow.id, userId: workflow.user_id,
+    workflow, runId: run.id, status: 'queued', queuedAt: new Date().toISOString(),
+    source, position: jobQueue.length + 1 };
+  jobQueue.push(job);
+  return job;
+}
+
+function isWorkflowBusy(id) {
+  return jobQueue.some(job => job.workflowId === id) ||
+    [...executingJobs.values()].some(job => job.workflowId === id);
+}
+
 // Workflow execution endpoint
 app.post('/api/workflows/:id/execute', authenticate, async (req, res) => {
   const workflowId = req.params.id;
@@ -213,38 +232,10 @@ app.post('/api/workflows/:id/execute', authenticate, async (req, res) => {
       return res.status(404).json({ error: 'Workflow not found' });
     }
 
-    // Create workflow run record
-    const { data: workflowRun, error: runError } = await supabase
-      .from('workflow_runs')
-      .insert([{
-        workflow_id: workflowId,
-        user_id: workflow.user_id,
-        status: 'running',
-        logs: []
-      }])
-      .select()
-      .single();
+    const job = await enqueueWorkflow(workflow, 'manual');
+    const jobId = job.id;
+    const workflowRun = { id: job.runId };
 
-    if (runError) {
-      console.error('Error creating workflow run:', runError);
-      return res.status(500).json({ error: 'Failed to create workflow run' });
-    }
-
-    // Add to job queue
-    const jobId = `job_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    const job = {
-      id: jobId,
-      workflowId,
-      userId: req.userId,
-      workflow,
-      runId: workflowRun.id,
-      status: 'queued',
-      queuedAt: new Date().toISOString(),
-      position: jobQueue.length + 1
-    };
-
-    jobQueue.push(job);
-    
     res.json({
       success: true,
       jobId,
@@ -338,6 +329,7 @@ async function processJobQueue() {
   try {
     await addLog('info', `Started workflow execution: ${job.workflow.name}`);
     const executionResult = await executeWorkflow(job.workflow, job.runId);
+    if (executionResult.some(node => !node.success)) throw new Error('One or more workflow nodes failed');
     
     // Update workflow run status to completed
     await supabase
@@ -468,6 +460,7 @@ async function executeWorkflow(workflow, runId) {
           result = { success: true, message: `Processed ${node.type} node` };
       }
 
+      if (result?.success === false) throw new Error(result.error || result.message || 'Node failed');
       const duration = Date.now() - startTime;
       const nodeResult = {
         nodeId: node.id,
@@ -664,6 +657,9 @@ app.listen(PORT, () => {
   
   // Start scheduler
   import('./scheduler.js').then(({ startScheduler }) => {
-    startScheduler(jobQueue);
+    startScheduler(jobQueue, async workflow => {
+      await enqueueWorkflow(workflow);
+      void processJobQueue();
+    }, isWorkflowBusy);
   });
 });

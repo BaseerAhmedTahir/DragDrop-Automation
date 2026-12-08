@@ -1,4 +1,5 @@
 import express from 'express';
+import { requireUser, ownsJob } from './access.js';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
@@ -27,6 +28,8 @@ const supabase = createClient(
     }
   }
 );
+
+const authenticate = requireUser(supabase.auth);
 
 // In-memory job queue
 const jobQueue = [];
@@ -195,16 +198,15 @@ async function executeErrorHandler(config) {
   }
 }
 // Workflow execution endpoint
-app.post('/api/workflows/:id/execute', async (req, res) => {
+app.post('/api/workflows/:id/execute', authenticate, async (req, res) => {
   const workflowId = req.params.id;
-  const { authorization } = req.headers;
-  
   try {
     // Fetch workflow from database
     const { data: workflow, error } = await supabase
       .from('workflows')
       .select('*')
       .eq('id', workflowId)
+      .eq('user_id', req.userId)
       .single();
 
     if (error || !workflow) {
@@ -233,6 +235,7 @@ app.post('/api/workflows/:id/execute', async (req, res) => {
     const job = {
       id: jobId,
       workflowId,
+      userId: req.userId,
       workflow,
       runId: workflowRun.id,
       status: 'queued',
@@ -259,59 +262,30 @@ app.post('/api/workflows/:id/execute', async (req, res) => {
   }
 });
 
-// Get execution status
-app.get('/api/workflows/:id/status', (req, res) => {
-  const { jobId } = req.params;
-  
-  // Check if job is still in queue
-  const queuedJob = jobQueue.find(job => job.id === jobId);
-  if (queuedJob) {
-    return res.json({
-      status: queuedJob.status,
-      queuePosition: jobQueue.indexOf(queuedJob) + 1,
-      queueLength: jobQueue.length
-    });
+// Both status routes require ownership. The workflow route accepts a
+// workflow ID (latest known job), or the legacy job ID.
+function sendJobStatus(req, res, job) {
+  if (!ownsJob(job, req.userId)) return res.status(404).json({ error: 'Job not found' });
+  if (jobQueue.includes(job)) {
+    return res.json({ status: job.status, queuePosition: jobQueue.indexOf(job) + 1, queueLength: jobQueue.length });
   }
+  if (executingJobs.has(job.id)) return res.json({ status: job.status, message: 'Workflow is currently executing' });
+  const { userId, ...result } = job;
+  return res.json(result);
+}
 
-  // Check execution results
-  const result = executionResults.get(jobId);
-  if (result) {
-    return res.json(result);
-  }
-
-  res.status(404).json({ error: 'Job not found' });
+app.get('/api/workflows/:id/status', authenticate, (req, res) => {
+  const id = req.params.id;
+  const jobs = [...jobQueue, ...executingJobs.values(), ...executionResults.values()];
+  const job = jobs.filter(j => ownsJob(j, req.userId) && (j.workflowId === id || j.id === id || j.jobId === id))
+    .sort((a, b) => Date.parse(b.queuedAt || b.startedAt || 0) - Date.parse(a.queuedAt || a.startedAt || 0))[0];
+  return sendJobStatus(req, res, job);
 });
 
-// Get execution status by job ID
-app.get('/api/jobs/:jobId/status', (req, res) => {
-  const { jobId } = req.params;
-  
-  // Check if job is still in queue
-  const queuedJob = jobQueue.find(job => job.id === jobId);
-  if (queuedJob) {
-    return res.json({
-      status: queuedJob.status,
-      queuePosition: jobQueue.indexOf(queuedJob) + 1,
-      queueLength: jobQueue.length
-    });
-  }
-
-  // Check if job is currently executing
-  const executingJob = executingJobs.get(jobId);
-  if (executingJob) {
-    return res.json({
-      status: executingJob.status,
-      message: 'Workflow is currently executing'
-    });
-  }
-
-  // Check execution results
-  const result = executionResults.get(jobId);
-  if (result) {
-    return res.json(result);
-  }
-
-  res.status(404).json({ error: 'Job not found' });
+app.get('/api/jobs/:jobId/status', authenticate, (req, res) => {
+  const id = req.params.jobId;
+  const job = jobQueue.find(j => j.id === id) || executingJobs.get(id) || executionResults.get(id);
+  return sendJobStatus(req, res, job);
 });
 
 // Process job queue
@@ -381,6 +355,7 @@ async function processJobQueue() {
     
     const result = {
       jobId: job.id,
+      userId: job.userId ?? job.workflow.user_id,
       runId: job.runId,
       workflowId: job.workflowId,
       status: 'completed',
@@ -412,6 +387,7 @@ async function processJobQueue() {
     
     const result = {
       jobId: job.id,
+      userId: job.userId ?? job.workflow.user_id,
       runId: job.runId,
       workflowId: job.workflowId,
       status: 'failed',

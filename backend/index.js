@@ -1,5 +1,6 @@
 import express from 'express';
 import { randomUUID } from 'node:crypto';
+import { scheduleInterval } from './schedulePolicy.js';
 import { requireUser, ownsJob } from './access.js';
 import cors from 'cors';
 import dotenv from 'dotenv';
@@ -200,12 +201,23 @@ async function executeErrorHandler(config) {
 }
 // Shared queue construction for scheduled and manual executions.
 async function enqueueWorkflow(workflow, source = 'scheduler') {
-  const { data: run, error } = await supabase.from('workflow_runs')
-    .insert([{ workflow_id: workflow.id, user_id: workflow.user_id, status: 'running', logs: [] }])
-    .select().single();
-  if (error || !run) throw new Error('Failed to create workflow run');
+  let runId;
+  if (source === 'scheduler') {
+    const { data, error } = await supabase.rpc('claim_scheduled_workflow', {
+      p_workflow_id: workflow.id, p_interval_ms: scheduleInterval(workflow)
+    });
+    if (error) throw error;
+    if (!data) return null;
+    runId = data;
+  } else {
+    const { data: run, error } = await supabase.from('workflow_runs')
+      .insert([{ workflow_id: workflow.id, user_id: workflow.user_id, status: 'running', logs: [] }])
+      .select().single();
+    if (error || !run) throw new Error('Failed to create workflow run');
+    runId = run.id;
+  }
   const job = { id: randomUUID(), workflowId: workflow.id, userId: workflow.user_id,
-    workflow, runId: run.id, status: 'queued', queuedAt: new Date().toISOString(),
+    workflow, runId, status: 'queued', queuedAt: new Date().toISOString(),
     source, position: jobQueue.length + 1 };
   jobQueue.push(job);
   return job;
@@ -658,8 +670,9 @@ app.listen(PORT, () => {
   // Start scheduler
   import('./scheduler.js').then(({ startScheduler }) => {
     startScheduler(jobQueue, async workflow => {
-      await enqueueWorkflow(workflow);
-      void processJobQueue();
+      const job = await enqueueWorkflow(workflow);
+      if (job) void processJobQueue();
+      return job;
     }, isWorkflowBusy);
   });
 });
